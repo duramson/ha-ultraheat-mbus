@@ -1,3 +1,7 @@
+# Home Assistant's own pins for the version that the test plugin below installs.
+# Without them pip takes the newest release of every indirect dependency, and one
+# that Home Assistant is not ready for breaks all tests.
+-c https://raw.githubusercontent.com/home-assistant/core/2026.9.4/homeassistant/package_constraints.txt
 pytest-homeassistant-custom-component==0.13.367
 # requirements of the integration and of its dependency usb
 serialx==1.10.0
