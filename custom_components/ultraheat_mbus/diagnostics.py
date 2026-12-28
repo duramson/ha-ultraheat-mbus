@@ -3,7 +3,8 @@
 The raw telegrams are included so that readouts of other meter models can be analysed.
 Identification and fabrication numbers are zeroed in the raw telegrams and redacted in
 the decoded records. The serial port is redacted as well because its path can contain
-the serial number of the reading head.
+the serial number of the reading head. The text of the last error names the port, and
+the identifications when another meter answered, so both are replaced there too.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from typing import Any
 from homeassistant.const import CONF_DEVICE
 from homeassistant.core import HomeAssistant
 
-from .coordinator import UltraheatConfigEntry
+from .coordinator import UltraheatConfigEntry, _canonical_port
 from .mbus import InvalidFrameError, Telegram, is_identifying, redact_frame
 
 _REDACTED = "**REDACTED**"
@@ -43,12 +44,35 @@ def _telegram(telegram: Telegram) -> dict[str, Any]:
     }
 
 
+def _error(error: BaseException | None, identifying: set[str]) -> str | None:
+    """Return the type and text of an error without the port and identifications."""
+    if error is None:
+        return None
+    errors = [error]
+    while (cause := errors[-1].__cause__) is not None and cause not in errors:
+        errors.append(cause)
+    for err in errors:
+        # Translated errors carry the port and identifications as placeholders.
+        placeholders = getattr(err, "translation_placeholders", None) or {}
+        identifying |= {str(value) for value in placeholders.values()}
+    text = f"{type(error).__name__}: {error}"
+    for value in sorted(filter(None, identifying), key=len, reverse=True):
+        text = text.replace(value, _REDACTED)
+    return text
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: UltraheatConfigEntry
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
     coordinator = entry.runtime_data
     reading = coordinator.data
+    port = entry.data.get(CONF_DEVICE, "")
+    identifying = {
+        port,
+        await hass.async_add_executor_job(_canonical_port, port),
+        str(entry.unique_id),
+    }
     diagnostics: dict[str, Any] = {
         "port": _REDACTED if entry.data.get(CONF_DEVICE) else None,
         "options": dict(entry.options),
@@ -56,7 +80,9 @@ async def async_get_config_entry_diagnostics(
         "communication": {
             "last_update_success": coordinator.last_update_success,
             "last_error": (
-                None if coordinator.last_update_success else str(coordinator.last_exception)
+                None
+                if coordinator.last_update_success
+                else _error(coordinator.last_exception, identifying)
             ),
             "last_answer": coordinator.last_answer.isoformat()
             if coordinator.last_answer
