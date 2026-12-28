@@ -139,7 +139,8 @@ The *Import meter history* button (configuration) reads the meter's history agai
 ## Meter history
 
 The meter stores its readings at the due date (31 December) and at the end of each month,
-up to about two years back. After the first setup the integration reads these values once
+up to about two years back. A few minutes after the first setup, once Home Assistant has
+compiled the first statistics of the sensors, the integration reads these values once
 and imports them into the long-term statistics of *Heat energy* and *Volume*. The energy
 dashboard then shows the months since the meter was installed, not only the time since the
 integration was set up.
@@ -155,6 +156,9 @@ integration was set up.
 - The full readout keeps the meter transmitting for about 20 seconds, so it runs once and
   not on every start. If it fails, it is tried again at the next start. The *Import meter history*
   button starts it manually.
+- The import needs a value that Home Assistant has recorded, because the recorder continues
+  its running total from there. Until the first statistics exist, about five minutes after
+  the setup, the button reports that it is too early and does not read the meter.
 - Costs are not calculated for imported months.
 
 ## Polling interval and battery

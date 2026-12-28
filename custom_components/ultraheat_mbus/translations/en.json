@@ -51,6 +51,9 @@
     "history_failed": {
       "message": "Could not read the meter's history: {error}"
     },
+    "history_not_ready": {
+      "message": "Home Assistant has not recorded a value of this meter yet, so there is nothing the history could continue into. Try again in about ten minutes."
+    },
     "meter_changed": {
       "message": "The meter on {port} reports the identification {found} instead of {expected}. If the meter was replaced, remove this entry and add the new meter."
     },

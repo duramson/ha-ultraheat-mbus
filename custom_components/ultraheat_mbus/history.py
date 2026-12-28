@@ -10,6 +10,10 @@ start at 0 with the oldest imported value, as Home Assistant counts the first su
 statistic as consumption; the running sum of the recorded statistics is shifted to match,
 which leaves their hourly consumption unchanged. The first recorded hour is kept in the
 config entry, so importing again replaces the imported values and changes nothing else.
+
+Home Assistant keeps that running sum in the 5-minute statistics and continues it from
+there. An import therefore needs at least one of them: without one there is nothing to
+shift, and the recorder would start again at 0 after the imported values.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, time, timedelta
 import logging
+from typing import Literal, NamedTuple
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import (
@@ -35,7 +40,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
-from homeassistant.util.unit_conversion import EnergyConverter, VolumeConverter
+from homeassistant.util.unit_conversion import (
+    BaseUnitConverter,
+    EnergyConverter,
+    VolumeConverter,
+)
 
 from .const import CONF_HISTORY_IMPORTED, CONF_HISTORY_UNTIL, DOMAIN
 from .coordinator import UltraheatConfigEntry, async_read_meter
@@ -43,27 +52,55 @@ from .mbus import StoredValue
 
 _LOGGER = logging.getLogger(__name__)
 
-# sensor key -> (value, unit, unit class)
-_SENSORS: dict[str, tuple[Callable[[StoredValue], float | None], str, str]] = {
+# sensor key -> (value, unit of the meter values, converter of the unit class)
+_SENSORS: dict[
+    str, tuple[Callable[[StoredValue], float | None], str, type[BaseUnitConverter]]
+] = {
     "heat_energy": (
         lambda stored: stored.heat_energy,
         UnitOfEnergy.KILO_WATT_HOUR,
-        EnergyConverter.UNIT_CLASS,
+        EnergyConverter,
     ),
     "volume": (
         lambda stored: stored.volume,
         UnitOfVolume.CUBIC_METERS,
-        VolumeConverter.UNIT_CLASS,
+        VolumeConverter,
     ),
 }
 
 
+class HistoryNotReadyError(HomeAssistantError):
+    """Home Assistant has not compiled a statistic of the meter's sensors yet."""
+
+    def __init__(self) -> None:
+        """Initialize with the translated message."""
+        super().__init__(translation_domain=DOMAIN, translation_key="history_not_ready")
+
+
 async def async_import_history(hass: HomeAssistant, entry: UltraheatConfigEntry) -> int:
-    """Read the meter's storage and import it; return the number of imported values."""
+    """Read the meter's storage and import it; return the number of imported values.
+
+    Raises HistoryNotReadyError, before the meter is read, as long as Home Assistant
+    has no statistics of the meter's sensors.
+    """
     if "recorder" not in hass.config.components:
         raise HomeAssistantError(
             translation_domain=DOMAIN, translation_key="recorder_not_loaded"
         )
+    registry = er.async_get(hass)
+    recorded = [
+        await _async_first_recorded(hass, entity_id, None, unit, converter)
+        for key, (_, unit, converter) in _SENSORS.items()
+        if (
+            entity_id := registry.async_get_entity_id(
+                SENSOR_DOMAIN, DOMAIN, f"{entry.unique_id}_{key}"
+            )
+        )
+    ]
+    if not any(recorded):
+        # Reading all telegrams keeps the meter awake for about 20 s. Do not spend
+        # that on an import that cannot be aligned yet.
+        raise HistoryNotReadyError
     reading = await async_read_meter(hass, entry.data[CONF_DEVICE], all_telegrams=True)
     if reading.identification != entry.unique_id:
         raise HomeAssistantError(
@@ -75,10 +112,9 @@ async def async_import_history(hass: HomeAssistant, entry: UltraheatConfigEntry)
                 "found": reading.identification,
             },
         )
-    registry = er.async_get(hass)
     stored_until: dict[str, float] = dict(entry.data.get(CONF_HISTORY_UNTIL, {}))
     imported = 0
-    for key, (value_fn, unit, unit_class) in _SENSORS.items():
+    for key, (value_fn, unit, converter) in _SENSORS.items():
         entity_id = registry.async_get_entity_id(
             SENSOR_DOMAIN, DOMAIN, f"{reading.identification}_{key}"
         )
@@ -98,16 +134,19 @@ async def async_import_history(hass: HomeAssistant, entry: UltraheatConfigEntry)
             recorded_from = entry.created_at.replace(minute=0, second=0, microsecond=0)
         else:
             recorded_from = None
-        rows, until, adjustment = await _async_rows(
-            hass, entity_id, values, current, recorded_from
-        )
+        first = await _async_first_recorded(hass, entity_id, recorded_from, unit, converter)
+        if first is None:
+            # Nothing recorded for this sensor yet; a later import takes care of it.
+            continue
+        rows, until, adjustment = _rows(values, first)
         stored_until[key] = until.timestamp()
         if not rows:
             continue
-        metadata = await _async_metadata(hass, entity_id, unit, unit_class)
+        metadata = await _async_metadata(hass, entity_id, unit, converter.UNIT_CLASS)
         if adjustment:
+            # The unit is the one of the adjustment; Home Assistant converts it.
             get_instance(hass).async_adjust_statistics(entity_id, until, adjustment, unit)
-        async_import_statistics(hass, metadata, rows)
+        async_import_statistics(hass, metadata, _in_unit(rows, unit, metadata, converter))
         imported += len(rows)
     hass.config_entries.async_update_entry(
         entry,
@@ -145,60 +184,96 @@ def _daily(
     return result
 
 
-async def _async_rows(
+class _FirstRecorded(NamedTuple):
+    """The first statistic that Home Assistant recorded for a sensor."""
+
+    hour: datetime  # start of the hour it belongs to
+    state: float  # in the unit of the meter values
+    sum: float
+
+
+async def _async_first_recorded(
     hass: HomeAssistant,
     statistic_id: str,
-    values: list[tuple[datetime, float]],
-    current: float,
     recorded_from: datetime | None,
+    unit: str,
+    converter: type[BaseUnitConverter],
+) -> _FirstRecorded | None:
+    """Return the first recorded statistic from the given hour on, or None.
+
+    In the first hour after the setup there are only 5-minute statistics. They carry
+    the running sum that the recorder continues, so they are enough to align to.
+
+    The values are requested in the unit of the meter values: without that, Home
+    Assistant returns them in the unit the user picked for the entity.
+    """
+    start = recorded_from or dt_util.utc_from_timestamp(0)
+    period: Literal["hour", "5minute"]
+    for period in ("hour", "5minute"):
+        existing = await get_instance(hass).async_add_executor_job(
+            statistics_during_period,
+            hass,
+            start,
+            None,
+            {statistic_id},
+            period,
+            {converter.UNIT_CLASS: unit},
+            {"state", "sum"},
+        )
+        if not (recorded := existing.get(statistic_id)):
+            continue
+        first = recorded[0]
+        if (state := first.get("state")) is None or (total := first.get("sum")) is None:
+            return None
+        hour = dt_util.utc_from_timestamp(first["start"]).replace(
+            minute=0, second=0, microsecond=0
+        )
+        return _FirstRecorded(hour, state, total)
+    return None
+
+
+def _rows(
+    values: list[tuple[datetime, float]], first: _FirstRecorded
 ) -> tuple[list[StatisticData], datetime, float]:
     """Return the rows to import, the first recorded hour and the sum adjustment for it.
 
-    The adjustment shifts the sums from the first recorded hour on so that they
-    continue the imported sums, which start at 0.
+    The rows end before the first recorded hour and are spread towards its value. The
+    adjustment shifts the sums from that hour on so that they continue the imported
+    sums, which start at 0.
     """
-    existing = await get_instance(hass).async_add_executor_job(
-        statistics_during_period,
-        hass,
-        recorded_from or dt_util.utc_from_timestamp(0),
-        None,
-        {statistic_id},
-        "hour",
-        None,
-        {"state", "sum"},
-    )
+    until = first.hour
     points = [(_start(time), value) for time, value in values]
-    if recorded := existing.get(statistic_id):
-        # Align the sums to the first recorded hour and keep everything from there on.
-        first = recorded[0]
-        until = dt_util.utc_from_timestamp(first["start"])
-        if first.get("state") is None or first.get("sum") is None:
-            return [], until, 0.0
-        points = [point for point in points if point[0] < until]
-        if not points:
-            return [], until, 0.0
-        spread = _daily(points, (until, first["state"]))
-        adjustment = round(first["state"] - points[0][1] - first["sum"], 6)
-    else:
-        # Nothing recorded yet: end with the current value in the previous hour and
-        # leave the current hour to the recorder, which continues from there.
-        now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
-        until = now
-        points = [point for point in points if point[0] < now - timedelta(hours=1)]
-        if not points:
-            return [], until, 0.0
-        end = (now - timedelta(hours=1), current)
-        spread = [*_daily(points, end), end]
-        adjustment = 0.0
+    points = [point for point in points if point[0] < until]
+    if not points:
+        return [], until, 0.0
     base = points[0][1]
     return (
         [
             StatisticData(start=start, state=value, sum=round(value - base, 6))
-            for start, value in spread
+            for start, value in _daily(points, (until, first.state))
         ],
         until,
-        adjustment,
+        round(first.state - base - first.sum, 6),
     )
+
+
+def _in_unit(
+    rows: list[StatisticData],
+    unit: str,
+    metadata: StatisticMetaData,
+    converter: type[BaseUnitConverter],
+) -> list[StatisticData]:
+    """Convert the rows to the unit the statistic is stored in, if that is another one."""
+    stored_unit = metadata["unit_of_measurement"]
+    if stored_unit is None or stored_unit == unit:
+        return rows
+    convert = converter.converter_factory(unit, stored_unit)
+    return [
+        StatisticData(
+            start=row["start"], state=convert(row["state"]), sum=convert(row["sum"])
+        )
+        for row in rows
+    ]
 
 
 async def _async_metadata(

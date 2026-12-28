@@ -51,6 +51,9 @@
     "history_failed": {
       "message": "Die Historie des Zählers konnte nicht gelesen werden: {error}"
     },
+    "history_not_ready": {
+      "message": "Home Assistant hat noch keinen Wert dieses Zählers aufgezeichnet, an den die Historie anschließen könnte. In etwa zehn Minuten erneut versuchen."
+    },
     "meter_changed": {
       "message": "Der Zähler an {port} meldet die Kennung {found} statt {expected}. Wurde der Zähler getauscht, diesen Eintrag entfernen und den neuen Zähler hinzufügen."
     },
