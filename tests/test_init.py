@@ -77,7 +77,7 @@ async def test_start_without_answer_keeps_entities(
     read_meter.side_effect = None
     read_meter.return_value = reading
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=16))
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert hass.states.get("sensor.heat_meter_12345678_heat_energy").state == "143"
 
 
@@ -96,7 +96,7 @@ async def test_sensor_added_when_value_appears(
 
     read_meter.return_value = reading
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=16))
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert hass.states.get("sensor.heat_meter_12345678_flow_temperature") is not None
 
 
@@ -153,7 +153,7 @@ async def test_poll_counts_wake_attempts(
     read_meter.reset_mock()
     read_meter.return_value = replace(reading, wake_attempts=4, read_attempts=2)
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=16))
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     coordinator = config_entry.runtime_data
     assert coordinator.last_update_success
@@ -179,7 +179,7 @@ async def test_poll_fails_when_silent(
     read_meter.reset_mock()
     read_meter.side_effect = NoResponseError("only the echo")
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=16))
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     coordinator = config_entry.runtime_data
     assert not coordinator.last_update_success
@@ -204,7 +204,7 @@ async def test_other_meter_on_port(
 
     read_meter.return_value = replace(reading, identification="99999999", heat_energy=999)
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=16))
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     state = hass.states.get("sensor.heat_meter_12345678_heat_energy")
     assert state.state == STATE_UNAVAILABLE
