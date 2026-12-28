@@ -3,6 +3,9 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# A test takes a few seconds at most. One that hangs fails with the stacks of all
+# threads, where it would otherwise block the job until GitHub ends it after six hours.
+timeout = 60
 
 [tool.ruff]
 target-version = "py314"

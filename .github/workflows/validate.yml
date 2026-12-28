@@ -23,6 +23,7 @@ jobs:
 
   tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -30,4 +31,4 @@ jobs:
           python-version: "3.14"
       - run: pip install -r requirements_test.txt ruff
       - run: ruff check .
-      - run: pytest -q
+      - run: pytest -q --durations=25 --durations-min=1
